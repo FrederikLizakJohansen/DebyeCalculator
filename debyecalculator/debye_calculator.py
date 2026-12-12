@@ -1286,7 +1286,8 @@ class DebyeCalculator:
             torch.Tensor: The computed G(r) values.
         """
         damp = 1 if self.qdamp == 0.0 else torch.exp(-(self.r.squeeze(-1) * self.qdamp).pow(2) / 2)
-        lorch_mod = 1 if not self.lorch_mod else torch.sinc(self.q.squeeze(-1) * self.lorch_mod * (torch.pi / self.qmax))
+        # Lorch window M(Q) = sin(pi Q / Qmax) / (pi Q / Qmax); torch.sinc(x) is sin(pi x) / (pi x)
+        lorch_mod = 1 if not self.lorch_mod else torch.sinc(self.q.squeeze(-1) / self.qmax)
 
         # sin(q r) depends only on the grids; it is recomputed when update_parameters replaces them
         if getattr(self, '_sin_qr_grids', None) is None or self._sin_qr_grids[0] is not self.q or self._sin_qr_grids[1] is not self.r:
