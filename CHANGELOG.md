@@ -7,6 +7,10 @@
   Apple GPUs is 2.7-3.5x faster for particles of 4,000-150,000 atoms (Apple M3 Max, float32), where with 2.14 it is no
   faster than the CPU.
 
+### Fixed
+- The self-scattering term is summed per element, so its memory no longer grows with atoms × Q values (about 1.4 KB
+  per atom before). Particles above roughly 30 million atoms now work on MPS, and results are unchanged.
+
 ## 1.1.1
 
 ### Added
