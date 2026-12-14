@@ -21,10 +21,15 @@ check fails.
 
 ## Install
 
-Rust (needs a Rust toolchain, https://rustup.rs):
+Rust (needs a Rust toolchain, https://rustup.rs). Without a clone:
 
 ```bash
-pip install maturin
+pip install "debyecalculator-kernels @ git+https://github.com/FrederikLizakJohansen/DebyeCalculator#subdirectory=kernels"
+```
+
+From a clone:
+
+```bash
 pip install ./kernels          # or, while developing: maturin develop --release -m kernels/Cargo.toml
 ```
 
@@ -54,7 +59,7 @@ temporary tensor (distances, bins, moments, masks, interpolation weights...):
   positions and occupancies.
 
 The per-pair arithmetic is done in the calculation dtype in the same operation order as the PyTorch code (no fused
-multiply-add: Rust never contracts, the C code is compiled with `-ffp-contract=off`), and accumulated in float64.
+multiply-add: Rust never contracts), and accumulated in float64.
 The only difference from the PyTorch code is the order of the additions, so:
 
 - float64: results and gradients agree with the PyTorch code to ~1e-14;
@@ -84,7 +89,7 @@ Invalid input (atom indices out of range, distances outside the grid, NaN positi
   and makes one float64 atomic add per row atom: no per-pair atomics.
 - Square roots and float32 divisions are correctly rounded (`sqrt_rn`, `div_rn`); tile sizes can be tuned with
   `DEBYECALCULATOR_TRITON_BLOCK_R`, `..._BLOCK_C` and `..._NUM_WARPS`.
-- Tested and benchmarked on an NVIDIA A100 and an RTX 3090 (see [BENCHMARK.md](BENCHMARK.md)).
+- Tested and benchmarked on an NVIDIA A100 and an RTX 3090.
 
 ## Tests and benchmark
 
@@ -93,6 +98,5 @@ pytest debyecalculator                                   # all tests, with the d
 DEBYECALCULATOR_PAIR_BACKEND=torch pytest debyecalculator  # all tests on the PyTorch code
 pytest debyecalculator/test_pair_sum.py -k native        # the Rust kernels against PyTorch
 python kernels/benchmark.py --out results.jsonl          # time and peak memory, all backends and precisions
+python kernels/benchmark_report.py results.jsonl --out-dir report   # tables and charts (not committed)
 ```
-
-See [BENCHMARK.md](BENCHMARK.md) for results.

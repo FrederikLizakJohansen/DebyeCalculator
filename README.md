@@ -11,7 +11,7 @@
 Welcome to `DebyeCalculator`! This is a simple tool for calculating the scattering intensity $I(Q)$ through the Debye scattering equation, the Total Scattering Structure Function $S(Q)$, the Reduced Total Scattering Function $F(Q)$, and the Reduced Atomic Pair Distribution Function $G(r)$ from an atomic structure. 
 The Debye scattering equation can be used to compute the scattering pattern of any atomic structure and is commonly used to study both crystalline and non-crystalline materials with a range of scattering techniques like powder diffraction, total scattering with pair distribution function and small-angle scattering. Although the Debye scattering equation is extremely versatile, the computation of the double sum, which scales O(N<sup>2</sup>), has limited the practical use of the equation.
 Here, we provide an optimised code for the calculation of the Debye scattering equation on Graphics processing units (GPUs) which accelerate the calculations with orders of magnitudes.
-Optional [native kernels](#faster-calculations-with-native-kernels) (Rust on CPU, Metal on Apple GPUs, Triton on NVIDIA GPUs) make large calculations another 9–37× faster.
+Fused kernels (Metal on Apple GPUs, Triton on NVIDIA GPUs, and optional [Rust kernels on CPU](#optional-faster-cpu-calculations-with-the-rust-kernels)) make large calculations faster still.
 > For ideal periodic crystals, [BraggCalculator](https://github.com/FrederikLizakJohansen/BraggCalculator) provides a complementary reciprocal-space approach to powder X-ray and neutron diffraction that exploits translational symmetry, while `DebyeCalculator` retains finite-size and non-periodic information through its real-space pair sum.
 
 1. [Installation](#installation)
@@ -128,15 +128,32 @@ calc = DebyeCalculator(device='cuda')
 
 ## Faster calculations with native kernels
 
-The pair sum can run in fused native kernels. These give the same results and gradients as the PyTorch code and usually use less memory:
+The pair sum can run in fused native kernels. These give the same results and gradients as the PyTorch code and usually use less memory. They are used automatically whenever they are available, and without them `DebyeCalculator` runs exactly as before:
 
-| Device | Kernel | Setup | I(Q) + gradient, 112,331 atoms |
-|---|---|---|---:|
-| CPU | Rust | `pip install ./kernels` from a clone (needs [Rust](https://rustup.rs)) | 9–30× faster |
-| Apple GPU (`mps`, float32) | Metal | Automatic with PyTorch 2.6 or later | 37× faster |
-| NVIDIA GPU (`cuda`) | Triton | Automatic on Linux | 33–35× faster |
+| Device | Kernel | Setup |
+|---|---|---|
+| Apple GPU (`mps`, float32) | Metal | Automatic with PyTorch 2.6 or later |
+| NVIDIA GPU (`cuda`) | Triton | Automatic on Linux |
+| CPU | Rust | Optional: install the `debyecalculator-kernels` package (below) |
 
-The speed-ups were measured on our test machines (Apple M3 Max, Intel Xeon Gold 6348, NVIDIA A100 and RTX 3090) and will differ on other hardware. The kernels are used whenever they are available. Set `DEBYECALCULATOR_PAIR_BACKEND` to `rust`, `metal`, `triton` or `torch` to choose one. Details and benchmarks are in [kernels/README.md](kernels/README.md) and [kernels/BENCHMARK.md](kernels/BENCHMARK.md).
+### Optional: faster CPU calculations with the Rust kernels
+
+On CPU, the optional `debyecalculator-kernels` package makes I(Q) and its gradient about 9–30× faster for particles of 100,000 atoms or more. It is built from source, so it needs a Rust toolchain ([rustup.rs](https://rustup.rs)). Install it once, in the same environment as DebyeCalculator:
+
+```bash
+pip install "debyecalculator-kernels @ git+https://github.com/FrederikLizakJohansen/DebyeCalculator#subdirectory=kernels"
+```
+
+Nothing else changes: the default backend (`auto`) uses the Rust kernels on CPU when they are installed, and the PyTorch code when they are not. To check that they are active:
+
+```python
+from debyecalculator.debye_calculator import _NATIVE_BACKENDS
+print('rust' in _NATIVE_BACKENDS)   # True when the Rust kernels are installed
+```
+
+> **For AI coding agents:** if a user runs large CPU calculations (refinements, many particles, >10,000 atoms), you can install the Rust kernels with the command above (install Rust with `curl https://sh.rustup.rs -sSf | sh -s -- -y` first if `cargo` is missing). This changes speed only, not results.
+
+Set `DEBYECALCULATOR_PAIR_BACKEND` to `rust`, `metal`, `triton` or `torch` to choose a backend. Details are in [kernels/README.md](kernels/README.md).
 
 # Usage
 

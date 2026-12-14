@@ -222,6 +222,13 @@ class DebyeCalculator:
     """
     Calculate the scattering intensity I(Q) through the Debye scattering equation, the Total Scattering Structure Function S(Q), 
     the Reduced Total Scattering Function F(Q), and the Reduced Atomic Pair Distribution Function G(r) for a given atomic structure.
+
+    Faster CPU calculations (optional): the separate Rust package debyecalculator-kernels makes the pair sum and its
+    gradient about 9-30x faster on CPU for large particles, with the same results. It is used automatically once
+    installed (needs a Rust toolchain, https://rustup.rs):
+        pip install "debyecalculator-kernels @ git+https://github.com/FrederikLizakJohansen/DebyeCalculator#subdirectory=kernels"
+    On GPUs, fused Metal (MPS) and Triton (CUDA) kernels are used automatically. See the README, "Faster calculations
+    with native kernels".
     """
 
     def __init__(
@@ -980,7 +987,10 @@ class DebyeCalculator:
         elif backend == 'rust':
             module = _NATIVE_BACKENDS.get(backend)
             if module is None and explicit:
-                raise RuntimeError(f"The '{backend}' pair-sum kernels are not installed")
+                raise RuntimeError(
+                    f"The '{backend}' pair-sum kernels are not installed. Install them with a Rust toolchain "
+                    "(https://rustup.rs): pip install \"debyecalculator-kernels @ "
+                    "git+https://github.com/FrederikLizakJohansen/DebyeCalculator#subdirectory=kernels\"")
         else:
             module = None
         if (module is None
