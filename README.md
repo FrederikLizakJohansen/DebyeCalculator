@@ -19,6 +19,7 @@ Here, we provide an optimised code for the calculation of the Debye scattering e
     3. [Install locally](#install-locally)
     4. [Upgrading from 1.0.x](#upgrading-from-10x)
     5. [GPU support](#gpu-support)
+    6. [Faster calculations on CPU](#faster-calculations-on-cpu)
 3. [Usage](#usage)
     1. [Desktop app](#desktop-app)
     2. [Interactive mode](#interactive-mode)
@@ -123,6 +124,14 @@ from debyecalculator import DebyeCalculator
 
 calc = DebyeCalculator(device='cuda')
 ```
+
+## Faster calculations on CPU
+
+Install the optional `numba` extra to run the pair sum on CPU in kernels compiled with [Numba](https://numba.pydata.org):
+```bash
+pip install "debyecalculator[numba]"
+```
+Results and gradients are the same as without it. For a particle of 107,000 atoms on a 12-thread laptop CPU, I(Q) is 5–9× faster and I(Q) with its gradient 6–10× faster. Nothing else changes: `DebyeCalculator` uses Numba on CPU whenever it is installed. To run the PyTorch code instead, set the environment variable `DEBYECALCULATOR_PAIR_BACKEND=torch`.
 
 # Usage
 
