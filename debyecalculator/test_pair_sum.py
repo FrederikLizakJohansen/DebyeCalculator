@@ -281,6 +281,97 @@ def test_self_scattering_memory_does_not_scale_with_atoms_times_q(monkeypatch):
     assert max(largest) < n_atoms * nq // 10
 
 
+# -- Numba kernels ------------------------------------------------------------------------------------------------------
+
+from debyecalculator import numba_pair_sum
+
+needs_numba = pytest.mark.skipif(not numba_pair_sum.AVAILABLE, reason='needs Numba (pip install debyecalculator[numba])')
+
+
+def iq_and_gradients(monkeypatch, backend, dtype, source, partial=None, occupancy=None, **kwargs):
+    """I(Q) and its gradients with respect to positions and occupancies, in float64, with the given pair-sum backend."""
+    monkeypatch.setenv('DEBYECALCULATOR_PAIR_BACKEND', backend)
+    calc = DebyeCalculator(device='cpu', dtype=dtype, **kwargs)
+    structure = calc._initialize_structures(source)[0]
+    if occupancy is not None:
+        structure = structure._replace(occupancy=occupancy.to(dtype))
+    xyz = structure.xyz.clone().requires_grad_(True)
+    occ = structure.occupancy.clone().requires_grad_(True)
+    iq = calc.compute_iq(structure._replace(xyz=xyz, occupancy=occ), partial=partial)
+    (iq * torch.linspace(0.5, 1.5, iq.numel(), dtype=iq.dtype)).sum().backward()
+    return iq.detach().double(), xyz.grad.double(), occ.grad.double()
+
+
+@needs_numba
+@pytest.mark.parametrize('dtype, tolerance', [(torch.float64, 1e-12), (torch.float32, 2e-5)])
+@pytest.mark.parametrize('kwargs, partial, random_occupancy', [
+    ({}, None, False),
+    ({}, None, True),
+    ({'rthres': 2.0}, None, True),
+    ({}, 'Co-O', True),
+    ({}, 'O-O', False),
+])
+def test_numba_kernels_match_torch(monkeypatch, dtype, tolerance, kwargs, partial, random_occupancy):
+    source = particle(12.0)
+    occupancy = None
+    if random_occupancy:
+        occupancy = torch.rand(len(source[0]), dtype=torch.float64, generator=torch.Generator().manual_seed(0)) + 0.5
+    reference = iq_and_gradients(monkeypatch, 'torch', torch.float64, source, partial, occupancy, **kwargs)
+    result = iq_and_gradients(monkeypatch, 'numba', dtype, source, partial, occupancy, **kwargs)
+    for value, expected in zip(result, reference):
+        assert relative_error(value.numpy(), expected.numpy()) < tolerance
+
+
+@needs_numba
+def test_numba_kernels_threads_and_batches_do_not_change_results(monkeypatch):
+    source = particle(12.0)
+    reference = iq_and_gradients(monkeypatch, 'numba', torch.float64, source, num_threads=1)
+    for kwargs in (dict(num_threads=4), dict(num_threads=3, batch_size=50_000)):
+        result = iq_and_gradients(monkeypatch, 'numba', torch.float64, source, **kwargs)
+        for value, expected in zip(result, reference):
+            assert relative_error(value.numpy(), expected.numpy()) < 1e-13
+
+
+@needs_numba
+def test_numba_kernels_report_progress_and_cancel(monkeypatch):
+    from debyecalculator.debye_calculator import CalculationCancelled
+    monkeypatch.setenv('DEBYECALCULATOR_PAIR_BACKEND', 'numba')
+    calc = DebyeCalculator(device='cpu', batch_size=50_000)
+    structure = calc._initialize_structures(particle(12.0))[0]
+    fractions = []
+    calc.progress_callback = fractions.append
+    calc.compute_iq(structure)
+    assert len(fractions) > 1 and fractions[-1] == 1.0
+    calc.progress_callback = lambda fraction: fraction < 0.5
+    with pytest.raises(CalculationCancelled):
+        calc.compute_iq(structure)
+
+
+@needs_numba
+def test_numba_kernels_reject_distances_outside_the_grid():
+    positions = np.array([0.0, 10.0])
+    occupancy = np.ones(2)
+    with pytest.raises(ValueError, match='outside the distance grid'):
+        numba_pair_sum.spread_moments(positions, positions * 0, positions * 0, occupancy,
+                                      positions, positions * 0, positions * 0, occupancy,
+                                      0, 1, True, 1.0, 0.0, np.zeros((5, 4)))
+
+
+def test_pair_backend_selection(monkeypatch):
+    calc = DebyeCalculator(device='cpu')
+    monkeypatch.setenv('DEBYECALCULATOR_PAIR_BACKEND', 'torch')
+    assert not calc._uses_numba_pair_sum()
+    monkeypatch.setenv('DEBYECALCULATOR_PAIR_BACKEND', 'fortran')
+    with pytest.raises(ValueError):
+        calc._uses_numba_pair_sum()
+    monkeypatch.setattr(numba_pair_sum, 'AVAILABLE', False)
+    monkeypatch.setenv('DEBYECALCULATOR_PAIR_BACKEND', 'auto')
+    assert not calc._uses_numba_pair_sum()
+    monkeypatch.setenv('DEBYECALCULATOR_PAIR_BACKEND', 'numba')
+    with pytest.raises(ImportError, match='debyecalculator\\[numba\\]'):
+        calc._uses_numba_pair_sum()
+
+
 # -- compatibility with 1.0.x ----------------------------------------------------------------------------------------
 
 def test_constructor_keeps_parameter_order_of_1_0():

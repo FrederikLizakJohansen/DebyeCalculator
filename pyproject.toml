@@ -38,9 +38,11 @@ scipy = ">=1.7.3"
 prettytable = ">=3.0.0"
 pyside6 = {version = ">=6.5", optional = true}
 pyqtgraph = {version = ">=0.13", optional = true}
+numba = {version = ">=0.58.1", optional = true}
 
 [tool.poetry.extras]
 gui = ["pyside6", "pyqtgraph"]
+numba = ["numba"]
 
 [tool.poetry.scripts]
 debyecalculator-gui = "debyecalculator.gui:main"

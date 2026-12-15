@@ -57,8 +57,13 @@ jobs:
           pip install torch
         fi
 
-    - name: Install DebyeCalculator with the GUI extra
-      run: pip install -e ".[gui]" pytest
+    - name: Install DebyeCalculator with the GUI and numba extras
+      run: pip install -e ".[gui,numba]" pytest
 
     - name: Run pytest
       run: pytest -q debyecalculator
+
+    - name: Run pytest on the PyTorch pair sum
+      run: pytest -q debyecalculator
+      env:
+        DEBYECALCULATOR_PAIR_BACKEND: torch

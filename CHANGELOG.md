@@ -3,6 +3,11 @@
 ## Unreleased
 
 ### Added
+- The optional `numba` extra (`pip install "debyecalculator[numba]"`) installs Numba, and the grid pair sum and its
+  gradient then run in compiled kernels on CPU. For 107,000 atoms on a 12-thread laptop CPU, I(Q) is 5-9x faster and
+  I(Q) with gradients 6-10x faster. Results and gradients agree with the PyTorch code to ~1e-14 in float64 and to
+  round-off in float32. The environment variable `DEBYECALCULATOR_PAIR_BACKEND` (`auto`, `numba`, `torch`) selects the
+  code.
 - `device='mps'` with PyTorch before 2.15 issues a `UserWarning` recommending an upgrade: with PyTorch 2.15, G(r) on
   Apple GPUs is 2.7-3.5x faster for particles of 4,000-150,000 atoms (Apple M3 Max, float32), where with 2.14 it is no
   faster than the CPU. PyTorch 2.15 needs Python 3.10 or later, so Python 3.8 and 3.9 get no warning.

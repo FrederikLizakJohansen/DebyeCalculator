@@ -42,6 +42,7 @@ from ase.io import read, write
 from ase.build import make_supercell
 from ase.build.tools import sort as ase_sort
 
+from debyecalculator import numba_pair_sum
 from debyecalculator.utility.profiling import Profiler
 from debyecalculator.utility.generate import generate_nanoparticles, load_elements_info
 
@@ -136,6 +137,18 @@ def _warn_if_slow_mps_torch(stacklevel: int = 3) -> None:
             UserWarning,
             stacklevel=stacklevel,
         )
+
+
+_LAGRANGE_COEFFICIENTS = [
+    [0.0, -1 / 3, 1 / 2, -1 / 6],
+    [1.0, -1 / 2, -1.0, 1 / 2],
+    [0.0, 1.0, 1 / 2, -1 / 2],
+    [0.0, -1 / 6, 0.0, 1 / 6],
+]
+"""
+Cubic Lagrange weights of the grid nodes k-1, k, k+1 and k+2 for a distance in bin k at fractional position s: row m
+holds the coefficients of 1, s, s^2 and s^3 of the weight of node k-1+m.
+"""
 
 
 class CalculationCancelled(Exception):
@@ -885,6 +898,74 @@ class DebyeCalculator:
 
         return hist
 
+    def _uses_numba_pair_sum(self) -> bool:
+        """
+        Whether the loops over atom pairs of the grid pair sum run in the Numba kernels (debyecalculator.numba_pair_sum):
+        on CPU in float32 or float64 when Numba is installed. The environment variable DEBYECALCULATOR_PAIR_BACKEND
+        selects 'auto' (the default), 'numba' (raises ImportError without Numba) or 'torch' (the PyTorch code).
+        """
+        backend = os.environ.get('DEBYECALCULATOR_PAIR_BACKEND', 'auto').lower()
+        if backend not in ('auto', 'numba', 'torch'):
+            raise ValueError(f"DEBYECALCULATOR_PAIR_BACKEND must be 'auto', 'numba' or 'torch', not '{backend}'")
+        if backend == 'numba' and not numba_pair_sum.AVAILABLE:
+            raise ImportError("DEBYECALCULATOR_PAIR_BACKEND='numba' needs Numba: pip install debyecalculator[numba]")
+        return (backend != 'torch' and numba_pair_sum.AVAILABLE and self.device == 'cpu'
+                and self.dtype in (torch.float32, torch.float64))
+
+    def _numba_spread_pairs(self, xyz: torch.Tensor, occupancy: torch.Tensor, grid: '_Grid') -> torch.Tensor:
+        """
+        The histogram of _spread_pairs over all batches of the grid, of shape (n_element_pairs, n_nodes, 4), from the
+        Numba kernels.
+        """
+        elements = numba_pair_sum.ElementArrays(xyz, occupancy, grid.atom_indices, self.dtype)
+        histograms = self._run_jobs(
+            lambda jobs: numba_pair_sum.spread_pairs(jobs, elements, grid.n_element_pairs, grid.n_nodes, grid.dr,
+                                                     self.rthres, getattr(grid, 'progress', None)),
+            grid.jobs, grid.n_threads)
+        total = histograms[0]
+        for histogram in histograms[1:]:
+            total += histogram
+        return torch.from_numpy(total).to(grid.acc_dtype)
+
+    def _numba_pair_gradients(
+        self,
+        xyz: torch.Tensor,
+        occupancy: torch.Tensor,
+        grid: '_Grid',
+        h_nodes: torch.Tensor,
+        k_nodes: torch.Tensor,
+        need_xyz: bool,
+        need_occupancy: bool,
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """
+        The gradients of _grid_pair_sums_backward from the Numba kernels, given the node tables h and k of shape
+        (n_nodes + 3, n_element_pairs). Each element pair gets a table of the cubic polynomials that interpolate h and k
+        within each distance bin, so that a pair reads one row of it.
+        """
+        lagrange_coefficients = torch.tensor(_LAGRANGE_COEFFICIENTS, dtype=grid.acc_dtype)
+
+        def bin_polynomials(nodes):
+            return torch.stack([nodes[m:m + grid.n_nodes] for m in range(4)], dim=1) @ lagrange_coefficients
+
+        tables = [
+            torch.cat([bin_polynomials(h_nodes[:, t]), bin_polynomials(k_nodes[:, t])], dim=1).to(self.dtype).numpy()
+            for t in range(grid.n_element_pairs)
+        ]
+        elements = numba_pair_sum.ElementArrays(xyz, occupancy, grid.atom_indices, self.dtype)
+        results = self._run_jobs(
+            lambda jobs: numba_pair_sum.pair_gradients(jobs, elements, tables, grid.dr, self.rthres, need_xyz,
+                                                       need_occupancy),
+            grid.jobs, grid.n_threads)
+
+        grad_xyz, grad_occupancy = np.zeros(tuple(xyz.shape)), np.zeros(tuple(occupancy.shape))
+        for position_gradients, occupancy_gradients in results:
+            for indices, position_gradient, occupancy_gradient in zip(elements.atom_indices, position_gradients,
+                                                                      occupancy_gradients):
+                grad_xyz[indices] += position_gradient
+                grad_occupancy[indices] += occupancy_gradient
+        return (torch.from_numpy(grad_xyz).to(xyz.dtype) if need_xyz else None,
+                torch.from_numpy(grad_occupancy).to(occupancy.dtype) if need_occupancy else None)
+
     def _run_jobs(self, function, jobs: list, n_threads: int) -> list:
         """
         Run function(jobs_subset) for interleaved subsets of the jobs, in threads on CPU, and return the results.
@@ -905,18 +986,15 @@ class DebyeCalculator:
         """
         Forward pass of _GridPairSum: sum_p w_p sinc(q d_p) per element pair, of shape (n_element_pairs, nq).
         """
-        spread_args = (xyz, occupancy, grid.atom_indices, grid.n_element_pairs, grid.n_nodes, grid.dr, grid.acc_dtype,
-                       getattr(grid, 'progress', None))
-        hists = self._run_jobs(lambda jobs: self._spread_pairs(jobs, *spread_args), grid.jobs, grid.n_threads)
-        hist = torch.stack(hists).sum(0)
+        if self._uses_numba_pair_sum():
+            hist = self._numba_spread_pairs(xyz, occupancy, grid)
+        else:
+            spread_args = (xyz, occupancy, grid.atom_indices, grid.n_element_pairs, grid.n_nodes, grid.dr,
+                           grid.acc_dtype, getattr(grid, 'progress', None))
+            hists = self._run_jobs(lambda jobs: self._spread_pairs(jobs, *spread_args), grid.jobs, grid.n_threads)
+            hist = torch.stack(hists).sum(0)
 
-        # Cubic Lagrange weights of nodes k-1, k, k+1, k+2 for bin k, as polynomials in s (coefficients of 1, s, s^2, s^3)
-        lagrange_coefficients = torch.tensor([
-            [0.0, -1 / 3, 1 / 2, -1 / 6],
-            [1.0, -1 / 2, -1.0, 1 / 2],
-            [0.0, 1.0, 1 / 2, -1 / 2],
-            [0.0, -1 / 6, 0.0, 1 / 6],
-        ], device=self.device, dtype=grid.acc_dtype)
+        lagrange_coefficients = torch.tensor(_LAGRANGE_COEFFICIENTS, device=self.device, dtype=grid.acc_dtype)
         bin_weights = hist @ lagrange_coefficients.T
         node_weights = torch.zeros((grid.n_element_pairs, grid.n_nodes + 3), device=self.device, dtype=grid.acc_dtype)
         for j in range(4):
@@ -957,6 +1035,9 @@ class DebyeCalculator:
                 derivative = torch.where(r_chunk == 0, torch.zeros_like(x),
                                          (torch.cos(x) - sinc) / torch.where(r_chunk == 0, torch.ones_like(r_chunk), r_chunk))
                 h_nodes[start:start + nodes_per_chunk] = derivative @ g.T
+
+        if self._uses_numba_pair_sum():
+            return self._numba_pair_gradients(xyz, occupancy, grid, h_nodes, k_nodes, need_xyz, need_occupancy)
 
         # Per-pair arithmetic in the calculation dtype; tables and accumulation in acc_dtype
         h_nodes, k_nodes = h_nodes.to(self.dtype), k_nodes.to(self.dtype)
