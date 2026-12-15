@@ -3,6 +3,8 @@ Tests of the pair-sum implementation against a brute-force Debye sum, covering t
 the distance-grid path, batching, threads, partials, rthres, occupancies and particle generation.
 """
 
+import sys
+
 import numpy as np
 import pytest
 import torch
@@ -279,6 +281,7 @@ def test_mps_warning_for_pytorch_before_2_15(monkeypatch, version, warns):
     import warnings
     from debyecalculator.debye_calculator import _warn_if_slow_mps_torch
     monkeypatch.setattr(torch, '__version__', version)
+    monkeypatch.setattr(sys, 'version_info', (3, 12, 0))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         _warn_if_slow_mps_torch()
@@ -287,7 +290,6 @@ def test_mps_warning_for_pytorch_before_2_15(monkeypatch, version, warns):
 
 @pytest.mark.parametrize('python_version', [(3, 8, 20), (3, 9, 23)])
 def test_no_mps_warning_where_pytorch_2_15_cannot_be_installed(monkeypatch, python_version):
-    import sys
     import warnings
     from debyecalculator.debye_calculator import _warn_if_slow_mps_torch
     monkeypatch.setattr(torch, '__version__', '2.4.1')
@@ -310,5 +312,6 @@ def test_mps_warning_only_for_mps(monkeypatch):
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason='needs an Apple GPU')
 def test_mps_warning_from_constructor(monkeypatch):
     monkeypatch.setattr(torch, '__version__', '2.14.1')
+    monkeypatch.setattr(sys, 'version_info', (3, 12, 0))
     with pytest.warns(UserWarning, match='PyTorch 2.15'):
         DebyeCalculator(device='mps')
