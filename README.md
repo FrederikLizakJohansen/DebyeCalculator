@@ -11,6 +11,7 @@
 Welcome to `DebyeCalculator`! This is a simple tool for calculating the scattering intensity $I(Q)$ through the Debye scattering equation, the Total Scattering Structure Function $S(Q)$, the Reduced Total Scattering Function $F(Q)$, and the Reduced Atomic Pair Distribution Function $G(r)$ from an atomic structure. 
 The Debye scattering equation can be used to compute the scattering pattern of any atomic structure and is commonly used to study both crystalline and non-crystalline materials with a range of scattering techniques like powder diffraction, total scattering with pair distribution function and small-angle scattering. Although the Debye scattering equation is extremely versatile, the computation of the double sum, which scales O(N<sup>2</sup>), has limited the practical use of the equation.
 Here, we provide an optimised code for the calculation of the Debye scattering equation on Graphics processing units (GPUs) which accelerate the calculations with orders of magnitudes.
+Compiled kernels ([Numba on CPU](#faster-calculations-on-cpu), optional; [Metal on Apple GPUs and Triton on NVIDIA GPUs](#faster-calculations-on-gpus), automatic) make large calculations faster still.
 > For ideal periodic crystals, [BraggCalculator](https://github.com/FrederikLizakJohansen/BraggCalculator) provides a complementary reciprocal-space approach to powder X-ray and neutron diffraction that exploits translational symmetry, while `DebyeCalculator` retains finite-size and non-periodic information through its real-space pair sum.
 
 1. [Installation](#installation)
@@ -20,6 +21,7 @@ Here, we provide an optimised code for the calculation of the Debye scattering e
     4. [Upgrading from 1.0.x](#upgrading-from-10x)
     5. [GPU support](#gpu-support)
     6. [Faster calculations on CPU](#faster-calculations-on-cpu)
+    7. [Faster calculations on GPUs](#faster-calculations-on-gpus)
 3. [Usage](#usage)
     1. [Desktop app](#desktop-app)
     2. [Interactive mode](#interactive-mode)
@@ -132,6 +134,18 @@ Install the optional `numba` extra to run the pair sum on CPU in kernels compile
 pip install "debyecalculator[numba]"
 ```
 Results and gradients are the same as without it. For a particle of 107,000 atoms on a 12-thread laptop CPU, I(Q) is 5–9× faster and I(Q) with its gradient 6–10× faster. Nothing else changes: `DebyeCalculator` uses Numba on CPU whenever it is installed. To run the PyTorch code instead, set the environment variable `DEBYECALCULATOR_PAIR_BACKEND=torch`.
+Tip: for large CPU calculations (refinements, many particles, more than ~10,000 atoms), install the `numba` extra as above. It changes speed only, not results.
+
+## Faster calculations on GPUs
+
+On GPUs the pair sum runs in fused kernels that ship with the package and are compiled at run time. They give the same results and gradients as the PyTorch code and use less GPU memory:
+
+| Device | Kernel | Setup |
+|---|---|---|
+| Apple GPU (`mps`, float32) | Metal | Automatic with PyTorch 2.6 or later |
+| NVIDIA GPU (`cuda`) | Triton | Automatic on Linux (Triton ships with PyTorch's CUDA wheels) |
+
+The kernels are used whenever they apply. Set `DEBYECALCULATOR_PAIR_BACKEND` to `metal`, `triton` or `torch` to choose one.
 
 # Usage
 

@@ -139,6 +139,10 @@ def _warn_if_slow_mps_torch(stacklevel: int = 3) -> None:
         )
 
 
+_PAIR_BACKENDS = ('auto', 'numba', 'metal', 'triton', 'torch')
+"""Values of DEBYECALCULATOR_PAIR_BACKEND (and DebyeCalculator._pair_backend) for the loops over atom pairs."""
+
+
 _LAGRANGE_COEFFICIENTS = [
     [0.0, -1 / 3, 1 / 2, -1 / 6],
     [1.0, -1 / 2, -1.0, 1 / 2],
@@ -225,6 +229,11 @@ class DebyeCalculator:
     """
     Calculate the scattering intensity I(Q) through the Debye scattering equation, the Total Scattering Structure Function S(Q), 
     the Reduced Total Scattering Function F(Q), and the Reduced Atomic Pair Distribution Function G(r) for a given atomic structure.
+
+    Faster calculations: on CPU, the optional numba extra (pip install "debyecalculator[numba]") runs the pair sum and
+    its gradient in compiled kernels, with the same results; it is used automatically once installed. On GPUs, fused
+    Metal (MPS) and Triton (CUDA) kernels are used automatically. See the README, "Faster calculations on CPU" and
+    "Faster calculations on GPUs".
     """
 
     def __init__(
@@ -377,6 +386,9 @@ class DebyeCalculator:
         # Optional callable receiving the completed fraction (0 to 1) of each pair sum; returning False cancels the
         # calculation with CalculationCancelled
         self.progress_callback = None
+
+        # Backend of the loops over atom pairs: None follows DEBYECALCULATOR_PAIR_BACKEND (see _pair_backend_choice)
+        self._pair_backend = None
 
     def __repr__(self):
         return (
@@ -846,6 +858,10 @@ class DebyeCalculator:
         Returns:
             torch.Tensor: Moments sum(w), sum(w s), sum(w s^2), sum(w s^3) per distance bin, of shape (n_element_pairs, n_nodes, 4).
         """
+        gpu = self._gpu_pair_kernels(acc_dtype, xyz, occupancy)
+        if gpu is not None:
+            return gpu.spread_pairs(jobs, xyz, occupancy, atom_indices, n_element_pairs, n_nodes, dr, self.rthres, progress)
+
         hist = torch.zeros((n_element_pairs, n_nodes, 4), device=self.device, dtype=acc_dtype)
         batch_moments = torch.zeros((4, n_nodes), device=self.device, dtype=self.dtype)
         uniform_occupancy = bool(torch.all(occupancy == 1))
@@ -898,18 +914,80 @@ class DebyeCalculator:
 
         return hist
 
+    def _pair_backend_choice(self) -> Tuple[str, bool]:
+        """
+        The requested backend of the grid pair sum and whether it was set explicitly on this instance: self._pair_backend
+        if set, else the environment variable DEBYECALCULATOR_PAIR_BACKEND ('auto' by default).
+        """
+        backend = getattr(self, '_pair_backend', None)
+        explicit = backend is not None
+        if not explicit:
+            backend = os.environ.get('DEBYECALCULATOR_PAIR_BACKEND', 'auto')
+        backend = backend.lower()
+        if backend not in _PAIR_BACKENDS:
+            raise ValueError(f"DEBYECALCULATOR_PAIR_BACKEND must be one of {', '.join(map(repr, _PAIR_BACKENDS))}, "
+                             f"not '{backend}'")
+        return backend, explicit
+
+    def _gpu_pair_kernels(self, acc_dtype: torch.dtype, *tensors: torch.Tensor):
+        """
+        The fused GPU kernels that apply to this calculation: Metal on MPS (see _metal_pair_kernels), Triton on CUDA
+        (see _triton_pair_kernels), else None.
+        """
+        return self._metal_pair_kernels(*tensors) or self._triton_pair_kernels(acc_dtype, *tensors)
+
+    def _triton_pair_kernels(self, acc_dtype: torch.dtype, *tensors: torch.Tensor):
+        """
+        The fused Triton kernels of the grid pair sum (debyecalculator.triton_pair_sum) if they apply to this calculation
+        (CUDA tensors of the calculation dtype, float32 or float64, accumulated in float64), the backend is 'auto' or
+        'triton', and they pass their self-test on this machine; else None for the PyTorch code.
+        An explicitly set self._pair_backend = 'triton' that can't be used raises RuntimeError.
+        """
+        backend, explicit = self._pair_backend_choice()
+        if backend not in ('auto', 'triton') or self.dtype not in (torch.float32, torch.float64) or acc_dtype != torch.float64:
+            return None
+        if not tensors or any(t.device.type != 'cuda' or t.dtype != self.dtype for t in tensors):
+            return None
+        from debyecalculator import triton_pair_sum
+        if triton_pair_sum.library() is None:
+            if explicit and backend == 'triton':
+                raise RuntimeError(f'The Triton pair-sum kernels are not available: {triton_pair_sum.unavailable_reason()}')
+            return None
+        return triton_pair_sum
+
+    def _metal_pair_kernels(self, *tensors: torch.Tensor):
+        """
+        The fused Metal kernels of the grid pair sum (debyecalculator.metal_pair_sum) if they apply to this calculation
+        (MPS tensors (xyz, occupancy) in float32, non-negative occupancies) and the backend is 'auto' or 'metal', else
+        None for the PyTorch code.
+        An explicitly set self._pair_backend = 'metal' that can't be used raises RuntimeError.
+        """
+        backend, explicit = self._pair_backend_choice()
+        if backend not in ('auto', 'metal') or self.dtype != torch.float32:
+            return None
+        if not tensors or any(t.device.type != 'mps' or t.dtype != torch.float32 for t in tensors):
+            return None
+        from debyecalculator import metal_pair_sum
+        if metal_pair_sum.library() is None:
+            if explicit and backend == 'metal':
+                raise RuntimeError(f'The Metal pair-sum kernels are not available: {metal_pair_sum._unavailable}')
+            return None
+        # The fixed-point histogram of the kernels needs non-negative occupancies
+        if len(tensors) > 1 and not metal_pair_sum.applies(tensors[1]):
+            return None
+        return metal_pair_sum
+
     def _uses_numba_pair_sum(self) -> bool:
         """
         Whether the loops over atom pairs of the grid pair sum run in the Numba kernels (debyecalculator.numba_pair_sum):
         on CPU in float32 or float64 when Numba is installed. The environment variable DEBYECALCULATOR_PAIR_BACKEND
-        selects 'auto' (the default), 'numba' (raises ImportError without Numba) or 'torch' (the PyTorch code).
+        selects 'auto' (the default), 'numba' (raises ImportError without Numba), 'metal' or 'triton' (the GPU kernels,
+        see _gpu_pair_kernels) or 'torch' (the PyTorch code); tests set it per instance with self._pair_backend.
         """
-        backend = os.environ.get('DEBYECALCULATOR_PAIR_BACKEND', 'auto').lower()
-        if backend not in ('auto', 'numba', 'torch'):
-            raise ValueError(f"DEBYECALCULATOR_PAIR_BACKEND must be 'auto', 'numba' or 'torch', not '{backend}'")
+        backend, _ = self._pair_backend_choice()
         if backend == 'numba' and not numba_pair_sum.AVAILABLE:
             raise ImportError("DEBYECALCULATOR_PAIR_BACKEND='numba' needs Numba: pip install debyecalculator[numba]")
-        return (backend != 'torch' and numba_pair_sum.AVAILABLE and self.device == 'cpu'
+        return (backend in ('auto', 'numba') and numba_pair_sum.AVAILABLE and self.device == 'cpu'
                 and self.dtype in (torch.float32, torch.float64))
 
     def _numba_spread_pairs(self, xyz: torch.Tensor, occupancy: torch.Tensor, grid: '_Grid') -> torch.Tensor:
@@ -1041,6 +1119,20 @@ class DebyeCalculator:
 
         # Per-pair arithmetic in the calculation dtype; tables and accumulation in acc_dtype
         h_nodes, k_nodes = h_nodes.to(self.dtype), k_nodes.to(self.dtype)
+
+        xyz_calc, occupancy_calc = xyz.detach().to(self.dtype), occupancy.detach().to(self.dtype)
+        gpu = self._gpu_pair_kernels(acc_dtype, xyz_calc, occupancy_calc)
+        if gpu is not None:
+            element_pairs = [None] * grid.n_element_pairs
+            for pair_number, a, b, _, _ in grid.jobs:
+                element_pairs[pair_number] = (a, b)
+            pairs = [(t, ab) for t, ab in enumerate(element_pairs) if ab is not None]
+            grad_xyz, grad_occupancy = gpu.pair_gradients(
+                xyz_calc, occupancy_calc, grid.atom_indices, [ab for _, ab in pairs],
+                h_nodes.T[[t for t, _ in pairs]], k_nodes.T[[t for t, _ in pairs]],
+                grid.dr, self.rthres, need_xyz, need_occupancy)
+            return (grad_xyz.view(xyz.shape).to(xyz.dtype) if need_xyz else None,
+                    grad_occupancy.view(occupancy.shape).to(occupancy.dtype) if need_occupancy else None)
 
         def worker(jobs):
             grad_xyz = torch.zeros(xyz.shape, device=self.device, dtype=acc_dtype) if need_xyz else None
