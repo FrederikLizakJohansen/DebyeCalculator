@@ -10,6 +10,9 @@
 ### Fixed
 - The self-scattering term is summed per element, so its memory no longer grows with atoms × Q values (about 1.4 KB
   per atom before). Particles above roughly 30 million atoms now work on MPS, and results are unchanged.
+- `lorch_mod=True` applies the Lorch window M(Q) = sin(πQ/Qmax) / (πQ/Qmax). The window had an extra factor of π
+  in its argument, so it crossed zero at Qmax/π, turned negative above it and damped G(r) too strongly. G(r) with
+  `lorch_mod=True` changes; all other results are unchanged.
 
 ## 1.1.1
 

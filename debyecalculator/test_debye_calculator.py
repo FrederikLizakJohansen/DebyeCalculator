@@ -250,3 +250,20 @@ def test_optimal_qstep(debye_calc):
     # Optimal qstep is π / (rmax + rstep), with a small tolerance for computational uncertainty
     optimal_qstep = math.pi / (calc.rmax + calc.rstep) + 1e-5
     assert calc.qstep <= optimal_qstep, f"Expected qstep <= {optimal_qstep}, but got qstep = {calc.qstep}"
+
+# Lorch modification
+def test_lorch_window():
+    """
+    Test that lorch_mod=True applies M(Q) = sin(pi Q / Qmax) / (pi Q / Qmax) to F(Q) before the Fourier transform.
+    """
+    calc = DebyeCalculator(device='cpu', dtype=torch.float64, qmin=1.0, qmax=30.0)
+    q = calc.q.squeeze(-1)
+    fq = torch.sin(2.5 * q) * torch.exp(-0.01 * q ** 2)
+    x = math.pi * q / calc.qmax
+    window = torch.sin(x) / x
+    assert torch.all(window > 0), "The Lorch window must be positive below Qmax"
+
+    calc.lorch_mod = False
+    expected = calc.compute_gr(fq * window)
+    calc.lorch_mod = True
+    assert torch.allclose(calc.compute_gr(fq), expected, rtol=1e-12, atol=1e-12), "Lorch window does not match M(Q)"
