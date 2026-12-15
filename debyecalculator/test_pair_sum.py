@@ -3,6 +3,8 @@ Tests of the pair-sum implementation against a brute-force Debye sum, covering t
 the distance-grid path, batching, threads, partials, rthres, occupancies and particle generation.
 """
 
+import sys
+
 import numpy as np
 import pytest
 import torch
@@ -279,6 +281,97 @@ def test_self_scattering_memory_does_not_scale_with_atoms_times_q(monkeypatch):
     assert max(largest) < n_atoms * nq // 10
 
 
+# -- Numba kernels ------------------------------------------------------------------------------------------------------
+
+from debyecalculator import numba_pair_sum
+
+needs_numba = pytest.mark.skipif(not numba_pair_sum.AVAILABLE, reason='needs Numba (pip install debyecalculator[numba])')
+
+
+def iq_and_gradients(monkeypatch, backend, dtype, source, partial=None, occupancy=None, **kwargs):
+    """I(Q) and its gradients with respect to positions and occupancies, in float64, with the given pair-sum backend."""
+    monkeypatch.setenv('DEBYECALCULATOR_PAIR_BACKEND', backend)
+    calc = DebyeCalculator(device='cpu', dtype=dtype, **kwargs)
+    structure = calc._initialize_structures(source)[0]
+    if occupancy is not None:
+        structure = structure._replace(occupancy=occupancy.to(dtype))
+    xyz = structure.xyz.clone().requires_grad_(True)
+    occ = structure.occupancy.clone().requires_grad_(True)
+    iq = calc.compute_iq(structure._replace(xyz=xyz, occupancy=occ), partial=partial)
+    (iq * torch.linspace(0.5, 1.5, iq.numel(), dtype=iq.dtype)).sum().backward()
+    return iq.detach().double(), xyz.grad.double(), occ.grad.double()
+
+
+@needs_numba
+@pytest.mark.parametrize('dtype, tolerance', [(torch.float64, 1e-12), (torch.float32, 2e-5)])
+@pytest.mark.parametrize('kwargs, partial, random_occupancy', [
+    ({}, None, False),
+    ({}, None, True),
+    ({'rthres': 2.0}, None, True),
+    ({}, 'Co-O', True),
+    ({}, 'O-O', False),
+])
+def test_numba_kernels_match_torch(monkeypatch, dtype, tolerance, kwargs, partial, random_occupancy):
+    source = particle(12.0)
+    occupancy = None
+    if random_occupancy:
+        occupancy = torch.rand(len(source[0]), dtype=torch.float64, generator=torch.Generator().manual_seed(0)) + 0.5
+    reference = iq_and_gradients(monkeypatch, 'torch', torch.float64, source, partial, occupancy, **kwargs)
+    result = iq_and_gradients(monkeypatch, 'numba', dtype, source, partial, occupancy, **kwargs)
+    for value, expected in zip(result, reference):
+        assert relative_error(value.numpy(), expected.numpy()) < tolerance
+
+
+@needs_numba
+def test_numba_kernels_threads_and_batches_do_not_change_results(monkeypatch):
+    source = particle(12.0)
+    reference = iq_and_gradients(monkeypatch, 'numba', torch.float64, source, num_threads=1)
+    for kwargs in (dict(num_threads=4), dict(num_threads=3, batch_size=50_000)):
+        result = iq_and_gradients(monkeypatch, 'numba', torch.float64, source, **kwargs)
+        for value, expected in zip(result, reference):
+            assert relative_error(value.numpy(), expected.numpy()) < 1e-13
+
+
+@needs_numba
+def test_numba_kernels_report_progress_and_cancel(monkeypatch):
+    from debyecalculator.debye_calculator import CalculationCancelled
+    monkeypatch.setenv('DEBYECALCULATOR_PAIR_BACKEND', 'numba')
+    calc = DebyeCalculator(device='cpu', batch_size=50_000)
+    structure = calc._initialize_structures(particle(12.0))[0]
+    fractions = []
+    calc.progress_callback = fractions.append
+    calc.compute_iq(structure)
+    assert len(fractions) > 1 and fractions[-1] == 1.0
+    calc.progress_callback = lambda fraction: fraction < 0.5
+    with pytest.raises(CalculationCancelled):
+        calc.compute_iq(structure)
+
+
+@needs_numba
+def test_numba_kernels_reject_distances_outside_the_grid():
+    positions = np.array([0.0, 10.0])
+    occupancy = np.ones(2)
+    with pytest.raises(ValueError, match='outside the distance grid'):
+        numba_pair_sum.spread_moments(positions, positions * 0, positions * 0, occupancy,
+                                      positions, positions * 0, positions * 0, occupancy,
+                                      0, 1, True, 1.0, 0.0, np.zeros((5, 4)))
+
+
+def test_pair_backend_selection(monkeypatch):
+    calc = DebyeCalculator(device='cpu')
+    monkeypatch.setenv('DEBYECALCULATOR_PAIR_BACKEND', 'torch')
+    assert not calc._uses_numba_pair_sum()
+    monkeypatch.setenv('DEBYECALCULATOR_PAIR_BACKEND', 'fortran')
+    with pytest.raises(ValueError):
+        calc._uses_numba_pair_sum()
+    monkeypatch.setattr(numba_pair_sum, 'AVAILABLE', False)
+    monkeypatch.setenv('DEBYECALCULATOR_PAIR_BACKEND', 'auto')
+    assert not calc._uses_numba_pair_sum()
+    monkeypatch.setenv('DEBYECALCULATOR_PAIR_BACKEND', 'numba')
+    with pytest.raises(ImportError, match='debyecalculator\\[numba\\]'):
+        calc._uses_numba_pair_sum()
+
+
 # -- compatibility with 1.0.x ----------------------------------------------------------------------------------------
 
 def test_constructor_keeps_parameter_order_of_1_0():
@@ -342,10 +435,23 @@ def test_mps_warning_for_pytorch_before_2_15(monkeypatch, version, warns):
     import warnings
     from debyecalculator.debye_calculator import _warn_if_slow_mps_torch
     monkeypatch.setattr(torch, '__version__', version)
+    monkeypatch.setattr(sys, 'version_info', (3, 12, 0))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
         _warn_if_slow_mps_torch()
     assert any('PyTorch 2.15' in str(w.message) for w in caught) == warns
+
+
+@pytest.mark.parametrize('python_version', [(3, 8, 20), (3, 9, 23)])
+def test_no_mps_warning_where_pytorch_2_15_cannot_be_installed(monkeypatch, python_version):
+    import warnings
+    from debyecalculator.debye_calculator import _warn_if_slow_mps_torch
+    monkeypatch.setattr(torch, '__version__', '2.4.1')
+    monkeypatch.setattr(sys, 'version_info', python_version)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        _warn_if_slow_mps_torch()
+    assert not any('PyTorch 2.15' in str(w.message) for w in caught)
 
 
 def test_mps_warning_only_for_mps(monkeypatch):
@@ -360,16 +466,14 @@ def test_mps_warning_only_for_mps(monkeypatch):
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason='needs an Apple GPU')
 def test_mps_warning_from_constructor(monkeypatch):
     monkeypatch.setattr(torch, '__version__', '2.14.1')
+    monkeypatch.setattr(sys, 'version_info', (3, 12, 0))
     with pytest.warns(UserWarning, match='PyTorch 2.15'):
         DebyeCalculator(device='mps')
 
 
-# -- native CPU kernels (kernels/) ----------------------------------------------------------------------------------
+# -- fused GPU kernels: helpers ---------------------------------------------------------------------------------------
 
-from debyecalculator.debye_calculator import _NATIVE_BACKENDS, CalculationCancelled
-
-native_backends = pytest.mark.parametrize('backend', sorted(_NATIVE_BACKENDS) or [
-    pytest.param(None, marks=pytest.mark.skip(reason='no native pair-sum kernels installed'))])
+from debyecalculator.debye_calculator import CalculationCancelled
 
 
 def with_backend(backend, **kwargs):
@@ -386,88 +490,6 @@ def pair_iq_and_gradients(calc, structure, occupancy, partial=None):
     weights = torch.linspace(0.5, 1.5, pair_iq.numel(), dtype=pair_iq.dtype, device=pair_iq.device)
     (pair_iq * weights).sum().backward()
     return pair_iq.detach().cpu().double(), xyz.grad.cpu().double(), occ.grad.cpu().double()
-
-
-@native_backends
-@pytest.mark.parametrize('dtype, tolerance', [(torch.float32, 1e-5), (torch.float64, 1e-12)])
-@pytest.mark.parametrize('kwargs, partial, uniform', [
-    (dict(), None, True),
-    (dict(), None, False),
-    (dict(rthres=2.5), None, False),
-    (dict(rthres=2.5), None, True),
-    (dict(), 'Co-O', False),
-    (dict(), 'O-O', True),
-    (dict(num_threads=1, batch_size=5_000), None, False),
-])
-def test_native_kernels_match_torch(backend, dtype, tolerance, kwargs, partial, uniform):
-    reference, native = with_backend('torch', dtype=dtype, **kwargs), with_backend(backend, dtype=dtype, **kwargs)
-    structure = reference._initialize_structures(particle(10.0))[0]
-    assert native._native_pair_kernels(torch.float64, structure.xyz, structure.occupancy) is _NATIVE_BACKENDS[backend]
-    assert reference._native_pair_kernels(torch.float64, structure.xyz, structure.occupancy) is None
-    n = len(structure.elements)
-    occupancy = torch.ones(n, dtype=torch.float64) if uniform else \
-        torch.rand(n, dtype=torch.float64, generator=torch.Generator().manual_seed(0)) * 0.5 + 0.5
-    for got, want in zip(pair_iq_and_gradients(native, structure, occupancy, partial),
-                         pair_iq_and_gradients(reference, structure, occupancy, partial)):
-        assert (got - want).norm() / want.norm() < tolerance
-
-
-@native_backends
-def test_native_kernels_threads_and_batches_do_not_change_results(backend):
-    structure = DebyeCalculator(device='cpu')._initialize_structures(particle(12.0))[0]
-    occupancy = torch.ones(len(structure.elements), dtype=torch.float64)
-    reference = pair_iq_and_gradients(with_backend(backend, dtype=torch.float64), structure._replace(
-        xyz=structure.xyz.double(), occupancy=structure.occupancy.double()), occupancy)
-    calc = with_backend(backend, dtype=torch.float64, num_threads=1, batch_size=1_000)
-    got = pair_iq_and_gradients(calc, structure._replace(xyz=structure.xyz.double(),
-                                                         occupancy=structure.occupancy.double()), occupancy)
-    for g, r in zip(got, reference):
-        assert (g - r).norm() / r.norm() < 1e-13
-
-
-@native_backends
-def test_native_kernels_report_progress_and_cancel(backend):
-    source = particle(12.0)
-    calc = with_backend(backend, num_threads=2, batch_size=20_000)
-    fractions = []
-    calc.progress_callback = fractions.append
-    calc.iq(source)
-    assert len(fractions) > 1 and fractions[-1] == pytest.approx(1.0)
-
-    calc.progress_callback = lambda fraction: False
-    with pytest.raises(CalculationCancelled):
-        calc.iq(source)
-
-
-@native_backends
-@pytest.mark.parametrize('dtype', [np.float32, np.float64])
-def test_native_kernels_reject_invalid_input(backend, dtype):
-    module = _NATIVE_BACKENDS[backend]
-    suffix = 'f32' if dtype == np.float32 else 'f64'
-    spread, backward = getattr(module, 'spread_pairs_' + suffix), getattr(module, 'grid_backward_' + suffix)
-    xyz = np.array([0, 0, 0, 1, 0, 0, 0, 2, 0], dtype=dtype)
-    idx = np.arange(3, dtype=np.int64)
-    hist = np.zeros(4 * 1000)
-
-    spread(xyz, None, idx, idx, 0, 3, True, 2.0 ** 8, 0.0, hist)
-    assert hist[0::4].sum() == 3  # three pairs i < j
-    with pytest.raises(ValueError):  # atom index out of range
-        spread(xyz, None, idx, np.array([0, 5], dtype=np.int64), 0, 3, False, 2.0 ** 8, 0.0, hist)
-    with pytest.raises(ValueError):  # distance beyond the grid
-        spread(xyz, None, idx, idx, 0, 3, True, 2.0 ** 8, 0.0, np.zeros(4 * 10))
-    with pytest.raises(ValueError):  # NaN position
-        spread(np.where(np.arange(9) == 4, np.nan, xyz).astype(dtype), None, idx, idx, 0, 3, True, 2.0 ** 8, 0.0, hist)
-    with pytest.raises(ValueError):  # rows beyond the element
-        spread(xyz, None, idx, idx, 0, 4, True, 2.0 ** 8, 0.0, hist)
-    with pytest.raises((TypeError, ValueError)):  # wrong dtype
-        spread(xyz.astype(np.float16), None, idx, idx, 0, 3, True, 2.0 ** 8, 0.0, hist)
-
-    table, occupancy = np.ones(1003, dtype=dtype), np.ones(3, dtype=dtype)
-    grad_xyz, grad_occupancy = np.zeros(9), np.zeros(3)
-    backward(xyz, occupancy, idx, idx, 0, 3, True, 2.0 ** 8, 0.0, table, table, grad_xyz, grad_occupancy)
-    assert np.allclose(grad_occupancy, 2.0)  # each atom pairs with two others, k = 1
-    with pytest.raises(ValueError):  # gradient without its table
-        backward(xyz, occupancy, idx, idx, 0, 3, True, 2.0 ** 8, 0.0, None, table, grad_xyz, grad_occupancy)
 
 
 # -- fused Metal kernels (debyecalculator/metal_pair_sum.py) ---------------------------------------------------------

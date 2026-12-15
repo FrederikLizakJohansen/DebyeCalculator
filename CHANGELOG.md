@@ -3,19 +3,27 @@
 ## Unreleased
 
 ### Added
-- Fused kernels for the grid pair sum and its gradient: Metal on Apple GPUs and Triton on NVIDIA GPUs (part of the
-  package, compiled at run time), and optional Rust kernels on the CPU (the separate `debyecalculator-kernels` package
-  in `kernels/`, built from source with a Rust toolchain; see the README). They are used automatically when available,
-  and without them everything runs on the PyTorch code as before. The environment variable
-  `DEBYECALCULATOR_PAIR_BACKEND` (`auto`, `rust`, `metal`, `triton`, `torch`) selects one. Results and gradients
-  agree with the PyTorch code to ~1e-14 in float64 and to round-off in float32.
+- The optional `numba` extra (`pip install "debyecalculator[numba]"`) installs Numba, and the grid pair sum and its
+  gradient then run in compiled kernels on CPU. For 107,000 atoms on a 12-thread laptop CPU, I(Q) is 5-9x faster and
+  I(Q) with gradients 6-10x faster. Results and gradients agree with the PyTorch code to ~1e-14 in float64 and to
+  round-off in float32. The environment variable `DEBYECALCULATOR_PAIR_BACKEND` (`auto`, `numba`, `torch`) selects the
+  code.
+- Fused kernels for the grid pair sum and its gradient on GPUs: Metal on Apple GPUs (`device='mps'`, float32) and
+  Triton on NVIDIA GPUs (`device='cuda'`, float32 and float64). They are part of the package, compiled at run time
+  and used automatically when available; otherwise the PyTorch code runs as before. `DEBYECALCULATOR_PAIR_BACKEND`
+  also accepts `metal` and `triton`. With PyTorch 2.15, I(Q) with gradients for 112,331 atoms is 23x faster on an
+  Apple M3 Max and 26-34x faster on an A100. Results and gradients agree with the PyTorch code to ~1e-14 in float64
+  and to round-off in float32.
 - `device='mps'` with PyTorch before 2.15 issues a `UserWarning` recommending an upgrade: with PyTorch 2.15, G(r) on
   Apple GPUs is 2.7-3.5x faster for particles of 4,000-150,000 atoms (Apple M3 Max, float32), where with 2.14 it is no
-  faster than the CPU.
+  faster than the CPU. PyTorch 2.15 needs Python 3.10 or later, so Python 3.8 and 3.9 get no warning.
 
 ### Fixed
 - The self-scattering term is summed per element, so its memory no longer grows with atoms × Q values (about 1.4 KB
   per atom before). Particles above roughly 30 million atoms now work on MPS, and results are unchanged.
+- `lorch_mod=True` applies the Lorch window M(Q) = sin(πQ/Qmax) / (πQ/Qmax). The window had an extra factor of π
+  in its argument, so it crossed zero at Qmax/π, turned negative above it and damped G(r) too strongly. G(r) with
+  `lorch_mod=True` changes; all other results are unchanged.
 
 ## 1.1.1
 

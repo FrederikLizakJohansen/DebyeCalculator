@@ -1,3 +1,0 @@
-target/
-# Reports written by benchmark_report.py (tables and charts); summaries go in the PR description
-benchmark_results/*/
