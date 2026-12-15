@@ -134,7 +134,7 @@ Install the optional `numba` extra to run the pair sum on CPU in kernels compile
 pip install "debyecalculator[numba]"
 ```
 Results and gradients are the same as without it. For a particle of 107,000 atoms on a 12-thread laptop CPU, I(Q) is 5–9× faster and I(Q) with its gradient 6–10× faster. Nothing else changes: `DebyeCalculator` uses Numba on CPU whenever it is installed. To run the PyTorch code instead, set the environment variable `DEBYECALCULATOR_PAIR_BACKEND=torch`.
-> **For AI coding agents:** for large CPU calculations (refinements, many particles, more than ~10,000 atoms), install the `numba` extra as above. It changes speed only, not results.
+Tip: for large CPU calculations (refinements, many particles, more than ~10,000 atoms), install the `numba` extra as above. It changes speed only, not results.
 
 ## Faster calculations on GPUs
 
