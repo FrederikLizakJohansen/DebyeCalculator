@@ -122,8 +122,11 @@ def _single_intra_op_thread():
 def _warn_if_slow_mps_torch(stacklevel: int = 3) -> None:
     """
     Warn when device='mps' runs with a PyTorch release before 2.15, whose MPS backend runs the pair sum several times
-    slower (2.7-3.5x for 4,000-150,000 atoms on an M3 Max).
+    slower (2.7-3.5x for 4,000-150,000 atoms on an M3 Max). PyTorch 2.15 needs Python 3.10 or later, so there is no
+    warning on Python 3.8 and 3.9.
     """
+    if sys.version_info[:2] < (3, 10):
+        return
     major, minor = (int(part) for part in re.match(r'(\d+)\.(\d+)', str(torch.__version__)).groups())
     if (major, minor) < (2, 15):
         warnings.warn(
