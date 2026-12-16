@@ -198,6 +198,18 @@ def _accumulate_gradients(row_x, row_y, row_z, row_occupancy, col_x, col_y, col_
         row_occupancy_gradient[row] += row_go
 
 
+def _compile(kernel):
+    """
+    The kernel compiled with Numba, with the machine code cached on disk so that later sessions skip compilation.
+    Numba raises RuntimeError when it finds no writable cache directory, for example for a read-only installation and
+    home directory; the kernel then compiles anew in each session.
+    """
+    try:
+        return njit(nogil=True, cache=True, error_model='numpy')(kernel)
+    except RuntimeError:
+        return njit(nogil=True, error_model='numpy')(kernel)
+
+
 if njit is not None:
-    spread_moments = njit(nogil=True, cache=True, error_model='numpy')(_spread_moments)
-    accumulate_gradients = njit(nogil=True, cache=True, error_model='numpy')(_accumulate_gradients)
+    spread_moments = _compile(_spread_moments)
+    accumulate_gradients = _compile(_accumulate_gradients)

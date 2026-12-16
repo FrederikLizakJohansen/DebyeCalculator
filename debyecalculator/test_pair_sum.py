@@ -3,6 +3,9 @@ Tests of the pair-sum implementation against a brute-force Debye sum, covering t
 the distance-grid path, batching, threads, partials, rthres, occupancies and particle generation.
 """
 
+import os
+import shutil
+import subprocess
 import sys
 
 import numpy as np
@@ -356,6 +359,31 @@ def test_numba_kernels_reject_distances_outside_the_grid():
                                       positions, positions * 0, positions * 0, occupancy,
                                       0, 1, True, 1.0, 0.0, np.zeros((5, 4)))
 
+
+
+@needs_numba
+@pytest.mark.skipif(sys.platform == 'win32' or os.geteuid() == 0, reason='needs POSIX permissions and a non-root user')
+def test_numba_kernels_work_without_a_writable_cache(tmp_path):
+    package = tmp_path / 'read_only'
+    package.mkdir()
+    shutil.copy(numba_pair_sum.__file__, package)
+    package.chmod(0o555)
+    script = (
+        'import numpy as np, numba_pair_sum as m\n'
+        'x = np.array([0.0, 1.0]); o = np.ones(2); h = np.zeros((40, 4))\n'
+        'm.spread_moments(x, x * 0, x * 0, o, x, x * 0, x * 0, o, 0, 2, True, 32.0, 0.0, h)\n'
+        'print(h[:, 0].sum())\n'
+    )
+    unwritable = str(package / 'home')
+    environment = {**os.environ, 'PYTHONPATH': str(package), 'HOME': unwritable, 'XDG_CACHE_HOME': unwritable}
+    environment.pop('NUMBA_CACHE_DIR', None)
+    try:
+        result = subprocess.run([sys.executable, '-c', script], cwd=tmp_path, env=environment, capture_output=True,
+                                text=True)
+    finally:
+        package.chmod(0o755)
+    assert result.returncode == 0, result.stderr
+    assert float(result.stdout) == 1.0
 
 def test_pair_backend_selection(monkeypatch):
     calc = DebyeCalculator(device='cpu')
