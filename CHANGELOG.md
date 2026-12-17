@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0
 
 ### Added
 - The optional `numba` extra (`pip install "debyecalculator[numba]"`) installs Numba, and the grid pair sum and its
