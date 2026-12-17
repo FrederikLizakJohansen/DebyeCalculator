@@ -564,6 +564,28 @@ def test_metal_kernels_fall_back_when_their_self_test_fails(monkeypatch):
         calc._metal_pair_kernels(xyz, occupancy)
 
 
+@metal
+def test_metal_histogram_carries_past_64_bits():
+    # A bin moment that already holds 2^64 - 1 units must carry into the third word, not wrap around to 0
+    from debyecalculator import metal_pair_sum
+    lib = metal_pair_sum.library()
+    xyz = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], device='mps')
+    occupancy = torch.ones(2, device='mps')
+    indices = torch.arange(2, device='mps', dtype=torch.int64)
+    n_nodes, dr, scale = 40, 1.0 / 32, 2.0 ** 31
+    bin_of_pair = 32  # distance 1 at dr = 1/32: s = 0, so only moment 0 gets the pair
+    hist = torch.zeros((1, n_nodes * metal_pair_sum.WORDS_PER_NODE), device='mps', dtype=torch.int32)
+    hist[0, bin_of_pair * metal_pair_sum.WORDS_PER_NODE + 0] = -1  # low word 0xFFFFFFFF
+    hist[0, bin_of_pair * metal_pair_sum.WORDS_PER_NODE + 1] = -1  # middle word 0xFFFFFFFF
+    error = torch.zeros(1, device='mps', dtype=torch.int32)
+    lib.spread_pairs(xyz.reshape(-1), occupancy, indices, indices, hist[0], error, 0, 2, 2, 1, 0, 1, 1.0 / dr, 0.0,
+                     n_nodes, scale, threads=[2, 1])
+    assert error.item() == 0
+    moments = metal_pair_sum.fixed_point_to_float(hist, scale).view(n_nodes, 4)
+    assert moments[bin_of_pair, 0].item() == (2.0 ** 64 - 1 + scale) / scale
+    assert moments.sum().item() == moments[bin_of_pair, 0].item()
+
+
 def mps_source(radius):
     elements, xyz = particle(radius)
     return elements, xyz.astype(np.float32)
