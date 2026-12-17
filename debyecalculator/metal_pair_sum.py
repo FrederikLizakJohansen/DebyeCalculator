@@ -6,9 +6,12 @@ The kernels do the per-pair work of DebyeCalculator._spread_pairs (forward) and
 DebyeCalculator._grid_pair_sums_backward (backward) in one pass over the pairs, without batch-sized temporaries:
 
 - forward: each thread takes one row atom i and a segment of the column atoms j, and adds the bin moments
-  w, w s, w s^2, w s^3 of each pair to a histogram in 64-bit fixed point (two 32-bit atomics with carry). Each moment
-  is rounded once to a multiple of 1/scale (scale = 2^31 / max w); the sums themselves are exact for any number of
-  atoms, unlike float32 atomic adds. Moments are non-negative, so negative occupancies use the PyTorch code.
+  w, w s, w s^2, w s^3 of each pair to a histogram in fixed point (32-bit atomics with carry). Each moment is rounded
+  once to a multiple of 1/scale (scale = 2^31 / max w); the sums themselves are exact, unlike float32 atomic adds. A
+  pair adds up to 2^31 to a moment, so 64 bits (two words) could wrap around after about 8.6e9 pairs in one bin. When
+  an element pair has that many pairs (about 131,000 atoms of one element), the histogram uses 96 bits (three words,
+  2^65 such pairs), which costs about 10% more time; otherwise 64 bits (see fixed_point_words). Moments are
+  non-negative, so negative occupancies use the PyTorch code.
 - backward: each thread takes one atom i and a segment of the atoms j of the other element and sums its own gradient
   terms over ordered pairs (i, j), with compensated summation; one atomic add per thread and segment.
 
@@ -34,6 +37,18 @@ inline void add_fixed(device atomic<uint>* h, float v, float scale)
     if (old > 0xFFFFFFFFu - q) atomic_fetch_add_explicit(h + 1, 1u, memory_order_relaxed);
 }
 
+// The same for the 96-bit fixed-point number (h[0] low, h[1] middle, h[2] high word). Each word that wraps around
+// carries 1 into the next one, so the sum is exact whatever the order of the adds.
+inline void add_fixed_wide(device atomic<uint>* h, float v, float scale)
+{
+    const uint q = (uint)rint(v * scale);
+    const uint old = atomic_fetch_add_explicit(h, q, memory_order_relaxed);
+    if (old > 0xFFFFFFFFu - q) {
+        const uint old_middle = atomic_fetch_add_explicit(h + 1, 1u, memory_order_relaxed);
+        if (old_middle == 0xFFFFFFFFu) atomic_fetch_add_explicit(h + 2, 1u, memory_order_relaxed);
+    }
+}
+
 // Bin moments of the pairs (row atom, column segment); threads = [n_rows, n_segments]
 kernel void spread_pairs(
     device const float* xyz,
@@ -52,6 +67,7 @@ kernel void spread_pairs(
     constant float& rthres,
     constant long& n_bins,
     constant float& scale,
+    constant long& words,
     uint2 pos [[thread_position_in_grid]])
 {
     const long r = pos.x;
@@ -81,11 +97,19 @@ kernel void spread_pairs(
         const float s2 = s * s;
         const float s3 = s2 * s;
         const float w = weighted ? oi * occupancy[j] : 1.0f;
-        device atomic<uint>* h = hist + 8 * k;
-        add_fixed(h, w, scale);
-        add_fixed(h + 2, s * w, scale);
-        add_fixed(h + 4, s2 * w, scale);
-        add_fixed(h + 6, s3 * w, scale);
+        // Four moments per grid node, each in `words` 32-bit words
+        device atomic<uint>* h = hist + 4 * words * k;
+        if (words == 3) {
+            add_fixed_wide(h, w, scale);
+            add_fixed_wide(h + 3, s * w, scale);
+            add_fixed_wide(h + 6, s2 * w, scale);
+            add_fixed_wide(h + 9, s3 * w, scale);
+        } else {
+            add_fixed(h, w, scale);
+            add_fixed(h + 2, s * w, scale);
+            add_fixed(h + 4, s2 * w, scale);
+            add_fixed(h + 6, s3 * w, scale);
+        }
     }
 }
 
@@ -286,22 +310,44 @@ def spread_pairs(jobs, xyz, occupancy, atom_indices, n_element_pairs, n_nodes, d
     # Fixed point: largest power of two with max(w) * scale <= 2^31 (moments are at most w)
     max_weight = float(occupancy.max()) ** 2 if weighted and occupancy.numel() else 1.0
     scale = 2.0 ** min(31, math.floor(31 - math.log2(max(max_weight, 2.0 ** -60))))
-    hist = torch.zeros((n_element_pairs, n_nodes * 8), device=device, dtype=torch.int32)
+    sizes = [idx.numel() for idx in indices]
+    pair_counts = [sizes[a] * (sizes[a] - 1) // 2 if a == b else sizes[a] * sizes[b] for _, a, b, _, _ in jobs]
+    words = fixed_point_words(max(pair_counts, default=0), max_weight, scale)
+    hist = torch.zeros((n_element_pairs, n_nodes * 4 * words), device=device, dtype=torch.int32)
     error = torch.zeros(1, device=device, dtype=torch.int32)
 
     for pair_number, a, b, start, stop in jobs:
         n_rows, n_b = stop - start, indices[b].numel()
         n_segments = _segments(n_rows, n_b)
         lib.spread_pairs(xyz, occupancy, indices[a], indices[b], hist[pair_number], error, start, n_rows, n_b,
-                         int(a == b), int(weighted), n_segments, 1.0 / dr, float(rthres), n_nodes, scale,
+                         int(a == b), int(weighted), n_segments, 1.0 / dr, float(rthres), n_nodes, scale, words,
                          threads=[n_rows, n_segments])
         if progress is not None:
             progress.step()
 
     _check(error)
-    words = hist.cpu().to(torch.int64) & 0xFFFFFFFF
-    total = (words[:, 1::2] * 2 ** 32 + words[:, 0::2]).double() / scale
+    total = fixed_point_to_float(hist, scale, words)
     return total.to(device=device, dtype=torch.float32).view(n_element_pairs, n_nodes, 4)
+
+
+def fixed_point_words(max_pairs, max_weight, scale):
+    """
+    32-bit words per fixed-point number: 2 (64 bits) if max_pairs pairs, each adding at most max_weight * scale, can't
+    wrap a bin around, else 3 (96 bits, 2^65 such pairs).
+    """
+    return 2 if max_pairs * round(max_weight * scale) < 2 ** 64 else 3
+
+
+def fixed_point_to_float(hist, scale, words):
+    """
+    The values of a histogram of fixed-point numbers (int32 tensor, `words` words per number, low word first), divided
+    by scale, as a float64 tensor on the CPU of shape (..., numbers).
+    """
+    w = (hist.cpu().to(torch.int64) & 0xFFFFFFFF).double()
+    total = w[..., 0::words] + w[..., 1::words] * 2.0 ** 32
+    if words == 3:
+        total = total + w[..., 2::3] * 2.0 ** 64
+    return total / scale
 
 
 def pair_gradients(xyz, occupancy, atom_indices, element_pairs, h_tables, k_tables, dr, rthres, need_xyz,
