@@ -10,7 +10,8 @@
   code.
 - Fused kernels for the grid pair sum and its gradient on GPUs: Metal on Apple GPUs (`device='mps'`, float32) and
   Triton on NVIDIA GPUs (`device='cuda'`, float32 and float64). They are part of the package, compiled at run time
-  and used automatically when available; otherwise the PyTorch code runs as before. `DEBYECALCULATOR_PAIR_BACKEND`
+  and used automatically when available and a small self-test against a float64 reference passes on first use;
+  otherwise the PyTorch code runs as before. `DEBYECALCULATOR_PAIR_BACKEND`
   also accepts `metal` and `triton`. With PyTorch 2.15, I(Q) with gradients for 112,331 atoms is 23x faster on an
   Apple M3 Max and 26-34x faster on an A100. Results and gradients agree with the PyTorch code to ~1e-14 in float64
   and to round-off in float32.

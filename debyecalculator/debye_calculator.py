@@ -958,8 +958,8 @@ class DebyeCalculator:
     def _metal_pair_kernels(self, *tensors: torch.Tensor):
         """
         The fused Metal kernels of the grid pair sum (debyecalculator.metal_pair_sum) if they apply to this calculation
-        (MPS tensors (xyz, occupancy) in float32, non-negative occupancies) and the backend is 'auto' or 'metal', else
-        None for the PyTorch code.
+        (MPS tensors (xyz, occupancy) in float32, non-negative occupancies), the backend is 'auto' or 'metal', and they
+        pass their self-test on this machine; else None for the PyTorch code.
         An explicitly set self._pair_backend = 'metal' that can't be used raises RuntimeError.
         """
         backend, explicit = self._pair_backend_choice()
@@ -970,7 +970,7 @@ class DebyeCalculator:
         from debyecalculator import metal_pair_sum
         if metal_pair_sum.library() is None:
             if explicit and backend == 'metal':
-                raise RuntimeError(f'The Metal pair-sum kernels are not available: {metal_pair_sum._unavailable}')
+                raise RuntimeError(f'The Metal pair-sum kernels are not available: {metal_pair_sum.unavailable_reason()}')
             return None
         # The fixed-point histogram of the kernels needs non-negative occupancies
         if len(tensors) > 1 and not metal_pair_sum.applies(tensors[1]):
