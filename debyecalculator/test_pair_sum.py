@@ -564,9 +564,20 @@ def test_metal_kernels_fall_back_when_their_self_test_fails(monkeypatch):
         calc._metal_pair_kernels(xyz, occupancy)
 
 
+def test_metal_histogram_widens_only_when_a_bin_could_wrap_around():
+    from debyecalculator.metal_pair_sum import fixed_point_words
+    scale = 2.0 ** 31
+    assert fixed_point_words(2 ** 33 - 1, 1.0, scale) == 2
+    assert fixed_point_words(2 ** 33, 1.0, scale) == 3
+    assert fixed_point_words(2 ** 34 - 1, 1.0, scale / 2) == 2
+    assert fixed_point_words(0, 1.0, scale) == 2
+
+
 @metal
-def test_metal_histogram_carries_past_64_bits():
-    # A bin moment that already holds 2^64 - 1 units must carry into the third word, not wrap around to 0
+@pytest.mark.parametrize('words', [2, 3])
+def test_metal_histogram_carries(words):
+    # A bin moment that holds the largest value of its width must carry: from the low into the high word (64 bits),
+    # and from the middle into the third word (96 bits)
     from debyecalculator import metal_pair_sum
     lib = metal_pair_sum.library()
     xyz = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], device='mps')
@@ -574,15 +585,17 @@ def test_metal_histogram_carries_past_64_bits():
     indices = torch.arange(2, device='mps', dtype=torch.int64)
     n_nodes, dr, scale = 40, 1.0 / 32, 2.0 ** 31
     bin_of_pair = 32  # distance 1 at dr = 1/32: s = 0, so only moment 0 gets the pair
-    hist = torch.zeros((1, n_nodes * metal_pair_sum.WORDS_PER_NODE), device='mps', dtype=torch.int32)
-    hist[0, bin_of_pair * metal_pair_sum.WORDS_PER_NODE + 0] = -1  # low word 0xFFFFFFFF
-    hist[0, bin_of_pair * metal_pair_sum.WORDS_PER_NODE + 1] = -1  # middle word 0xFFFFFFFF
+    hist = torch.zeros((1, n_nodes * 4 * words), device='mps', dtype=torch.int32)
+    start = 0.0
+    for word in range(words - 1):  # all but the top word at 0xFFFFFFFF
+        hist[0, bin_of_pair * 4 * words + word] = -1
+        start += (2.0 ** 32 - 1) * 2.0 ** (32 * word)
     error = torch.zeros(1, device='mps', dtype=torch.int32)
     lib.spread_pairs(xyz.reshape(-1), occupancy, indices, indices, hist[0], error, 0, 2, 2, 1, 0, 1, 1.0 / dr, 0.0,
-                     n_nodes, scale, threads=[2, 1])
+                     n_nodes, scale, words, threads=[2, 1])
     assert error.item() == 0
-    moments = metal_pair_sum.fixed_point_to_float(hist, scale).view(n_nodes, 4)
-    assert moments[bin_of_pair, 0].item() == (2.0 ** 64 - 1 + scale) / scale
+    moments = metal_pair_sum.fixed_point_to_float(hist, scale, words).view(n_nodes, 4)
+    assert moments[bin_of_pair, 0].item() == pytest.approx((start + scale) / scale, rel=1e-15)
     assert moments.sum().item() == moments[bin_of_pair, 0].item()
 
 
