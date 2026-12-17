@@ -505,6 +505,37 @@ def _metal_available():
 metal = pytest.mark.skipif(not _metal_available(), reason='Metal kernels need an Apple GPU and PyTorch 2.6 or later')
 
 
+needs_mps = pytest.mark.skipif(
+    not (torch.backends.mps.is_available() and hasattr(getattr(torch, 'mps', None), 'compile_shader')),
+    reason='needs an Apple GPU and PyTorch 2.6 or later')
+
+
+@needs_mps
+def test_metal_kernels_pass_their_self_test_on_apple_gpus():
+    # The other Metal tests skip when the kernels are unavailable, so a failing self-test shows here
+    from debyecalculator import metal_pair_sum
+    assert metal_pair_sum.library() is not None, f'Metal kernels unavailable: {metal_pair_sum.unavailable_reason()}'
+
+
+@needs_mps
+def test_metal_kernels_fall_back_when_their_self_test_fails(monkeypatch):
+    from debyecalculator import metal_pair_sum
+
+    def wrong_results():
+        raise RuntimeError('self-test failed for moments: relative error 1.0e+00')
+
+    monkeypatch.setattr(metal_pair_sum, '_library', None)
+    monkeypatch.setattr(metal_pair_sum, '_unavailable', None)
+    monkeypatch.setattr(metal_pair_sum, '_self_test', wrong_results)
+    calc = DebyeCalculator(device='mps')
+    xyz, occupancy = torch.rand((4, 3), device='mps'), torch.ones(4, device='mps')
+    calc._pair_backend = 'auto'
+    assert calc._metal_pair_kernels(xyz, occupancy) is None
+    calc._pair_backend = 'metal'
+    with pytest.raises(RuntimeError, match='self-test failed'):
+        calc._metal_pair_kernels(xyz, occupancy)
+
+
 def mps_source(radius):
     elements, xyz = particle(radius)
     return elements, xyz.astype(np.float32)

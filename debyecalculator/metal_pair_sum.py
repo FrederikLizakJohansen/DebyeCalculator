@@ -13,6 +13,8 @@ DebyeCalculator._grid_pair_sums_backward (backward) in one pass over the pairs, 
   terms over ordered pairs (i, j), with compensated summation; one atomic add per thread and segment.
 
 The per-pair arithmetic is in float32 in the operation order of the PyTorch code, without fast math or contraction.
+On first use, library() runs a small self-test against a float64 reference and reports the kernels as unavailable if
+it fails, so that a GPU or driver that computes wrong results falls back to the PyTorch code.
 """
 import math
 
@@ -177,16 +179,82 @@ _unavailable = None
 
 
 def library():
-    """The compiled kernels, or None if Metal kernels can't be compiled here."""
+    """
+    The compiled kernels if they work on this machine, else None. On first use the kernels are compiled and run a small
+    self-test against a float64 reference (see _self_test); any failure means the PyTorch code is used.
+    """
     global _library, _unavailable
     if _library is None and _unavailable is None:
         try:
             if not (hasattr(torch, 'mps') and hasattr(torch.mps, 'compile_shader') and torch.backends.mps.is_available()):
                 raise RuntimeError('torch.mps.compile_shader is not available')
             _library = torch.mps.compile_shader(SOURCE)
+            _self_test()
         except Exception as error:  # noqa: BLE001 - any failure means the PyTorch code is used
+            _library = None
             _unavailable = error
     return _library
+
+
+def unavailable_reason():
+    """Why the kernels can't be used here (an exception), or None if they can."""
+    library()
+    return _unavailable
+
+
+def _self_test():
+    """
+    Bin moments and gradients of a few random atoms against a float64 reference computed with PyTorch; raises
+    RuntimeError if they differ by more than float32 round-off.
+    """
+    device = torch.device('mps')
+    generator = torch.Generator().manual_seed(0)
+    n, dr = 40, 2.0 ** -6
+    xyz64 = torch.rand((n, 3), generator=generator, dtype=torch.float64) * 4
+    occupancy64 = torch.rand(n, generator=generator, dtype=torch.float64) * 0.5 + 0.5
+    split = n // 2
+    atom_indices = [torch.arange(split), torch.arange(split, n)]
+    element_pairs = [(0, 0), (0, 1), (1, 1)]
+    n_nodes = int(2 * 4 * math.sqrt(3) / dr) + 8
+    jobs = [(t, a, b, 0, atom_indices[a].numel()) for t, (a, b) in enumerate(element_pairs)]
+    h_tables = torch.rand((3, n_nodes + 3), generator=generator, dtype=torch.float64)
+    k_tables = torch.rand((3, n_nodes + 3), generator=generator, dtype=torch.float64)
+
+    # Reference: every pair of each element pair once (i < j within an element)
+    hist_ref = torch.zeros((3, n_nodes, 4), dtype=torch.float64)
+    grad_xyz_ref = torch.zeros((n, 3), dtype=torch.float64)
+    grad_occ_ref = torch.zeros(n, dtype=torch.float64)
+    for t, (a, b) in enumerate(element_pairs):
+        for p, i in enumerate(atom_indices[a].tolist()):
+            for q, j in enumerate(atom_indices[b].tolist()):
+                if a == b and q <= p:
+                    continue
+                diff = xyz64[i] - xyz64[j]
+                d = diff.norm()
+                u = d / dr
+                kk = int(math.floor(u))
+                s = float(u - kk)
+                w = occupancy64[i] * occupancy64[j]
+                hist_ref[t, kk] += w * torch.tensor([1.0, s, s ** 2, s ** 3], dtype=torch.float64)
+                weights = torch.tensor([s * (s - 1) * (s - 2) / -6, (s + 1) * (s - 1) * (s - 2) / 2,
+                                        (s + 1) * s * (s - 2) / -2, (s + 1) * s * (s - 1) / 6], dtype=torch.float64)
+                hv = (weights * h_tables[t, kk:kk + 4]).sum()
+                kv = (weights * k_tables[t, kk:kk + 4]).sum()
+                grad_xyz_ref[i] += hv / d * w * diff
+                grad_xyz_ref[j] -= hv / d * w * diff
+                grad_occ_ref[i] += kv * occupancy64[j]
+                grad_occ_ref[j] += kv * occupancy64[i]
+
+    xyz, occupancy = xyz64.to(device, torch.float32), occupancy64.to(device, torch.float32)
+    hist = spread_pairs(jobs, xyz, occupancy, atom_indices, 3, n_nodes, dr, 0.0)
+    grad_xyz, grad_occ = pair_gradients(xyz, occupancy, atom_indices, element_pairs,
+                                        h_tables.to(device, torch.float32), k_tables.to(device, torch.float32), dr, 0.0,
+                                        True, True)
+    for name, got, want in (('moments', hist, hist_ref), ('position gradients', grad_xyz.view(n, 3), grad_xyz_ref),
+                            ('occupancy gradients', grad_occ, grad_occ_ref)):
+        error = ((got.cpu().double() - want).norm() / want.norm()).item()
+        if not error < 1e-4:
+            raise RuntimeError(f'self-test failed for {name}: relative error {error:.1e}')
 
 
 def _segments(n_rows, n_cols):
